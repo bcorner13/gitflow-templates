@@ -1,0 +1,69 @@
+#!/bin/bash
+# Global pre-push guard (core.hooksPath = ~/.git-hooks). Installed 2026-12-12.
+# Blocks a push when the tracked content being pushed contains:
+#   - a real RFC1918 LAN address. Allowed defaults/examples: 10.0.x.x, 192.168.1.x, 192.168.4.x,
+#     and RFC 5737 doc ranges (192.0.2.x etc. are not RFC1918 so are never matched)
+#   - any *.duckdns.org hostname
+#   - secrets found by gitleaks, if gitleaks is installed (scans the commits being pushed)
+# Emergency bypass: git push --no-verify   (Bradley's call, never an agent's)
+#
+# NOTE: core.hooksPath replaces each repo's .git/hooks. If a repo ever needs its own hooks,
+# chain them from here.
+
+set -u
+ZERO=0000000000000000000000000000000000000000
+
+# Emits "  KIND  path:line: value" for every blocked item in the tree of commit $1.
+# git grep -z separates path / line / text with NUL, so colons in file names or "ip:port" are safe.
+scan_tree() {
+  git grep -z -I -n -E '[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|duckdns\.org' "$1" -- 2>/dev/null |
+  python3 -c '
+import sys, re
+ip = re.compile(r"(?<![0-9.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![0-9])(?!\.\d)")
+dd = re.compile(r"[A-Za-z0-9-]+\.duckdns\.org")
+for raw in sys.stdin.buffer.read().split(b"\n"):
+    parts = raw.split(b"\0")
+    if len(parts) < 3: continue          # format: <rev>:<path> NUL <line> NUL <text>
+    path = parts[0].split(b":", 1)[-1].decode("utf-8", "replace"); line = parts[1].decode(); text = b"\0".join(parts[2:]).decode("utf-8", "replace")
+    for m in ip.finditer(text):
+        a, b, c, d = map(int, m.groups())
+        if max(a, b, c, d) > 255: continue
+        bad = (a == 10 and b >= 1) or (a == 172 and 16 <= b <= 31) or \
+              (a == 192 and b == 168 and (c in (0, 2, 3) or c >= 5))
+        if bad: print(f"  LAN IP   {path}:{line}: {m.group(0)}")
+    for m in dd.finditer(text):
+        print(f"  duckdns  {path}:{line}: {m.group(0)}")
+'
+}
+
+fail=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "$ZERO" ] && continue            # branch deletion: nothing to scan
+  hits=$(scan_tree "$local_sha")
+  if [ -n "$hits" ]; then
+    echo "pre-push BLOCKED: $local_ref -> $remote_ref contains private network details:" >&2
+    echo "$hits" >&2
+    fail=1
+  fi
+  if command -v gitleaks >/dev/null 2>&1; then
+    if [ "$remote_sha" = "$ZERO" ]; then range="$local_sha --not --remotes"; else range="$remote_sha..$local_sha"; fi
+    if ! gitleaks git -v --no-banner --redact --exit-code 1 --log-opts="$range" . >&2; then
+      echo "pre-push BLOCKED: gitleaks found secrets in $local_ref (range: $range)" >&2
+      fail=1
+    fi
+  fi
+done
+
+if [ $fail -ne 0 ]; then
+  cat >&2 <<'MSG'
+How to fix (the flagged content is in commits that are not pushed yet, so editing the file is not enough):
+  - In the LAST commit only:   fix the file, `git add` it, then `git commit --amend`
+  - In an older unpushed commit: `git rebase -i @{upstream}` (or `-i <base>`), mark that commit `edit`,
+                                 fix it, `git commit --amend`, `git rebase --continue`
+  - Network details that must stay local belong in a gitignored file (e.g. CLAUDE.local.md).
+  - A real secret that was ever committed: rotate it too. It may already be copied somewhere.
+Then push again. Emergency bypass (Bradley's decision only): git push --no-verify
+MSG
+  exit 1
+fi
+exit 0
